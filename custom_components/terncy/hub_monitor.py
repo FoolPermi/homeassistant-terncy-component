@@ -222,8 +222,21 @@ class TerncyHubManager:
         """Run a dedicated mDNS browse that works even if HA's browser is quiet."""
         hubs = await self.hass.async_add_executor_job(_browse_terncy_hubs_sync, timeout)
         self._merge_hubs(hubs)
+        # Let running gateways learn about (possibly changed) addresses found
+        # by the scan even though the shared browser never reported them.
+        for txt_records in hubs.values():
+            self.hass.bus.async_fire(TERNCY_EVENT_SVC_UPDATE, txt_records)
         _LOGGER.debug("active scan result: %s", hubs)
         return self.available_hubs()
+
+    async def async_startup_discovery(self, delay: float = 2.0) -> None:
+        """Refresh hub addresses once after startup.
+
+        Home Assistant's shared zeroconf browser may never report the hub
+        (Docker/OrbStack), so do not rely on it having populated hubs.
+        """
+        await asyncio.sleep(delay)
+        await self.async_active_scan()
 
     async def async_wait_for_hubs(self, timeout: float = 8.0) -> dict:
         """Wait for hubs via HA browser, then fall back to an active scan."""

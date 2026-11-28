@@ -13,11 +13,11 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/rxwen/homeassistant-terncy-component/issues",
   "requirements": [
-    "terncy==0.4.1",
+    "terncy==0.4.2",
     "websockets>=10.3",
     "zeroconf>=0.28.8"
   ],
-  "version": "1.0.63",
+  "version": "1.0.64",
   "zeroconf": [
     {
       "type": "_websocket._tcp.local.",

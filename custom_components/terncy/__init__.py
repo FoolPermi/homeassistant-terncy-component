@@ -66,6 +66,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     gateway.start()
 
+    # Home Assistant's shared zeroconf browser can stay silent inside
+    # Docker/OrbStack. Scan for hubs in the background so the gateway also
+    # finds them when the address stored in the config entry is stale.
+    hass.async_create_task(hub_manager.async_startup_discovery())
+
     return True
 
 

@@ -49,6 +49,7 @@ from ..const import (
     HA_CLIENT_ID,
     TERNCY_EVENT_SVC_ADD,
     TERNCY_EVENT_SVC_REMOVE,
+    TERNCY_EVENT_SVC_UPDATE,
     TERNCY_HUB_ID_PREFIX,
     TERNCY_MANU_NAME,
 )
@@ -87,11 +88,19 @@ SetupHandler = Callable[
 class TerncyGateway:
     """Represents a Terncy Gateway."""
 
+    RECONNECT_DELAY = 2
+    # Number of failed connection attempts between dedicated mDNS scans.
+    RESCAN_EVERY = 30
+
     def __init__(self, hass: HomeAssistant, config_entry: ConfigEntry):
         self.hass = hass
         self.config_entry = config_entry
 
         self._stopped = False
+        self._connect_task: asyncio.Task | None = None
+        self._wake_connect = asyncio.Event()
+        self._unsub_listeners: list[CALLBACK_TYPE] = []
+        self._hub_manager = TerncyHubManager.instance(hass)
 
         self.parsed_devices: dict[str, TerncyDevice] = {}  # key: eid
         self._listeners: dict[str, set[Callable[[list[AttrValue]], None]]] = {}
@@ -130,63 +139,133 @@ class TerncyGateway:
         tern = self.api
         self._stopped = False
 
+        @callback
         def on_terncy_svc_add(event: Event):
-            """Terncy service found handler"""
+            """Terncy service found or updated handler."""
             dev_id = event.data[CONF_DEVID]
             if dev_id != tern.dev_id:
                 return
 
-            self.logger.debug("Found terncy service: %s %s", dev_id, event.data)
-            ip = event.data[CONF_IP]
-            if ip == "":
+            ip = event.data.get(CONF_IP)
+            if not ip:
                 self.logger.warning(
                     "dev %s's ip address is not valid. %s", dev_id, event.data
                 )
                 return
-            if not tern.is_connected():
-                tern.ip = ip
-                self.logger = logging.getLogger(f"{__name__}.{ip}")
-                self.logger.debug("Start connecting %s", dev_id)
-                self._stopped = False
-                self.async_create_background_task(self.api.start(), "Start")
 
+            self.logger.debug("Found terncy service: %s %s", dev_id, event.data)
+            old_ip = self.api.ip
+            self._apply_hub_info(event.data)
+            if self.api.ip != old_ip and self.is_connected:
+                # The hub moved; drop the socket pointing at the old address
+                # so the connection loop reconnects using the new one.
+                self.async_create_task(self.api.stop())
+            else:
+                self._async_start_connection()
+
+        @callback
         def on_terncy_svc_remove(event: Event):
-            """Terncy service stop handler"""
+            """Terncy service removed handler."""
             dev_id = event.data[CONF_DEVID]
             if dev_id != tern.dev_id:
                 return
 
-            self.logger.debug("on_terncy_svc_remove %s", event.data[CONF_DEVID])
-            self.async_create_task(self.stop())
+            self.logger.debug("on_terncy_svc_remove %s", dev_id)
+            # Drop the current socket so availability is refreshed, but keep
+            # retrying: the hub is often back before mDNS advertises it again.
+            self.async_create_task(self.api.stop())
 
-        self.hass.bus.async_listen(TERNCY_EVENT_SVC_ADD, on_terncy_svc_add)
-        self.hass.bus.async_listen(TERNCY_EVENT_SVC_REMOVE, on_terncy_svc_remove)
-
-        hub_manager = TerncyHubManager.instance(self.hass)
-        if (txt_records := hub_manager.hubs.get(tern.dev_id)) and not self.is_connected:
-            tern.ip = txt_records[CONF_IP]
-            self.logger.debug("Start connection to %s", tern.dev_id)
-            self.async_create_background_task(self.api.start(), "Start")
+        self._unsub_listeners = [
+            self.hass.bus.async_listen(TERNCY_EVENT_SVC_ADD, on_terncy_svc_add),
+            self.hass.bus.async_listen(TERNCY_EVENT_SVC_UPDATE, on_terncy_svc_add),
+            self.hass.bus.async_listen(TERNCY_EVENT_SVC_REMOVE, on_terncy_svc_remove),
+        ]
 
         tern.register_event_handler(self.terncy_event_handler)
 
+        # Connect even when mDNS has not reported the hub yet, using the
+        # address stored in the config entry. Home Assistant's shared zeroconf
+        # browser can stay silent inside Docker/OrbStack, which used to leave
+        # the integration unconnected until the user re-added it.
+        self._apply_hub_info(self._hub_manager.hubs.get(tern.dev_id))
+        self._async_start_connection()
+
+    def _apply_hub_info(self, hub_info: dict | None) -> None:
+        """Apply an address discovered via mDNS to the Terncy client."""
+        if not hub_info:
+            return
+
+        if ip := hub_info.get(CONF_IP):
+            self.api.ip = ip
+            self.logger = logging.getLogger(f"{__name__}.{ip}")
+            if self.config_entry.data.get(CONF_HOST) != ip:
+                # Keep the entry's fallback address current so a restart does
+                # not depend on mDNS to reach a hub whose address changed.
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry,
+                    data={**self.config_entry.data, CONF_HOST: ip},
+                )
+
+        if port := hub_info.get(CONF_PORT):
+            self.api.port = int(port)
+
+    @callback
+    def _async_start_connection(self) -> None:
+        """Start the connection supervisor or wake it from its retry delay."""
+        if self._stopped:
+            return
+
+        if self._connect_task is None or self._connect_task.done():
+            self._connect_task = self.async_create_background_task(
+                self._async_connect_loop(), "Connect"
+            )
+        else:
+            # A new address was discovered; retry immediately.
+            self._wake_connect.set()
+
+    async def _async_connect_loop(self) -> None:
+        """Keep the websocket connection alive until the gateway stops."""
+        attempts = 0
+        while not self._stopped:
+            self._apply_hub_info(self._hub_manager.hubs.get(self.api.dev_id))
+
+            attempts += 1
+            try:
+                # Blocks for the lifetime of the connection and returns when
+                # it fails or is closed.
+                await self.api.start()
+            except Exception:  # noqa: BLE001 - never kill the retry loop
+                self.logger.exception("Unexpected error while connecting")
+
+            if self._stopped:
+                break
+
+            # The shared zeroconf browser does not always surface the hub
+            # (Docker/OrbStack). Re-scan periodically while disconnected so a
+            # changed address is picked up without restarting Home Assistant.
+            if attempts % self.RESCAN_EVERY == 0:
+                try:
+                    await self._hub_manager.async_active_scan(timeout=3.0)
+                except Exception:  # noqa: BLE001
+                    self.logger.exception("mDNS scan failed")
+
+            try:
+                await asyncio.wait_for(
+                    self._wake_connect.wait(), timeout=self.RECONNECT_DELAY
+                )
+            except asyncio.TimeoutError:
+                pass
+            self._wake_connect.clear()
+
     async def stop(self):
         self._stopped = True
+        for unsub in self._unsub_listeners:
+            unsub()
+        self._unsub_listeners.clear()
+        if self._connect_task and not self._connect_task.done():
+            self._connect_task.cancel()
+        self._wake_connect.set()
         await self.api.stop()
-
-    async def reconnect(self):
-        """Terncy service retry connection handler"""
-        if self._stopped:
-            self.logger.debug("service stopped, don't retry")
-            return
-
-        await asyncio.sleep(2)
-        if self.is_connected:
-            self.logger.warning("service is still connected while retry")
-            return
-
-        self.logger.warning("Start reconnecting...")
-        await self.api.start()
 
     @property
     def unique_id(self):
@@ -275,8 +354,7 @@ class TerncyGateway:
             self.logger.warning("Disconnected: %s", self.unique_id)
             for device in self.parsed_devices.values():
                 device.set_available(False)
-            if not self._stopped:
-                self.async_create_background_task(self.reconnect(), "Reconnect")
+            # Reconnection is handled by _async_connect_loop.
 
         else:
             self.logger.warning("Unknown Event: %s", event)
